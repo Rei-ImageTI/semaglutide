@@ -4,7 +4,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 from io import BytesIO
 from matplotlib.backends.backend_pdf import PdfPages
-from matplotlib.ticker import MultipleLocator
+import matplotlib.dates as mdates
+from matplotlib.ticker import FormatStrFormatter, MultipleLocator
 from supabase import create_client
 from supabase.lib.client_options import SyncClientOptions
 from sklearn.linear_model import HuberRegressor, LogisticRegression, Ridge
@@ -300,7 +301,9 @@ def gerar_predicao_ml(df_historico, peso_inicial):
     }
     
     # Geração do Gráfico
-    fig, ax = plt.subplots(figsize=(10, 5))
+    # Mais alto que os demais (marcas de 0,5 kg em toda a faixa de peso) e com
+    # proporção próxima à da página A4 deitada, onde o PDF reaproveita a figura.
+    fig, ax = plt.subplots(figsize=(11, 7.5))
     ax.scatter(df_historico['data_registo'], y, color='black', label='Peso real', zorder=5)
     estilos_modelos = {
         "Ridge": ("blue", "Ridge polinomial"),
@@ -346,11 +349,21 @@ def gerar_predicao_ml(df_historico, peso_inicial):
     ax.set_title("Evolução e projeção do peso")
     ax.set_ylabel("Peso (kg)")
     ax.set_xlabel("Data")
+    # Eixo Y: marcas de 0,5 kg, com os valores dos dois lados do gráfico.
     ax.yaxis.set_major_locator(MultipleLocator(0.5))
+    ax.yaxis.set_major_formatter(FormatStrFormatter('%.1f'))
+    ax.tick_params(axis='y', which='both', left=True, right=True,
+                   labelleft=True, labelright=True, labelsize=8)
+    # Eixo X: datas no formato brasileiro, inclinadas para não se sobreporem.
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=8, maxticks=14))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter('%d/%m/%y'))
+    ax.tick_params(axis='x', labelsize=9)
+    plt.setp(ax.get_xticklabels(), rotation=45, ha='right', rotation_mode='anchor')
     ax.set_axisbelow(True)
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=8, loc='upper right', framealpha=0.9)
     ax.grid(True, alpha=0.3)
-    
+    fig.tight_layout()
+
     return fig, peso_atual, perda_atual, projecoes
 
 
