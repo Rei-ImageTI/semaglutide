@@ -1018,8 +1018,32 @@ def estilizar_grafico(fig, titulo, titulo_y, altura=480, titulo_x="Data", eixo_d
     fig.update_yaxes(title_text=titulo_y, showgrid=True)
     fig.update_xaxes(title_text=titulo_x, showgrid=True)
     if eixo_data:
-        fig.update_xaxes(tickformat="%d/%m/%y", hoverformat="%d/%m/%Y")
+        ajustar_eixo_datas(fig)
     return fig
+
+
+def ajustar_eixo_datas(fig):
+    """Marca uma data a cada 7 dias (dia/mês, na vertical), a partir da primeira data.
+
+    Em períodos curtos (até 3 semanas) a marcação passa a ser diária.
+    """
+    datas = []
+    for trace in fig.data:
+        if trace.x is not None and len(trace.x):
+            datas.append(pd.to_datetime(pd.Series(list(trace.x))))
+    if not datas:
+        return
+    datas = pd.concat(datas)
+    inicio, fim = datas.min().normalize(), datas.max().normalize()
+    passo_dias = 1 if (fim - inicio).days <= 21 else 7
+    fig.update_xaxes(
+        tick0=inicio,
+        dtick=passo_dias * 86_400_000,
+        tickformat="%d/%m",
+        tickangle=-90,
+        hoverformat="%d/%m/%Y",
+        tickfont=dict(size=11),
+    )
 
 
 def mostrar_grafico(fig, chave):
