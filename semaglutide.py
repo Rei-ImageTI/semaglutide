@@ -1086,8 +1086,8 @@ def grafico_peso_periodo_plotly(dados):
     )
     if len(dados) >= 3:
         fig.add_scatter(
-            x=datas, y=dados['peso'].rolling(3, min_periods=1).mean(), mode='lines',
-            name='Média móvel (3 registros)', line=dict(color=COR_MEDIA_MOVEL, width=3),
+            x=datas, y=dados['peso'].rolling(7, min_periods=1).mean(), mode='lines',
+            name='Média móvel (7 registros)', line=dict(color=COR_MEDIA_MOVEL, width=3),
             hovertemplate='%{x}<br>Média móvel: %{y:.2f} kg<extra></extra>',
         )
     return estilizar_grafico(fig, "Evolução do peso no período", "Peso (kg)", altura=430)
@@ -1638,7 +1638,7 @@ def gerar_pdf_historico(
             fig.subplots_adjust(left=0.10, right=0.95, top=0.88, bottom=0.16)
             ax.plot(dados['data_registo'], dados['peso'], marker='o', color='#1f77b4', label='Peso registrado')
             if len(dados) >= 3:
-                ax.plot(dados['data_registo'], dados['peso'].rolling(3, min_periods=1).mean(), color='#ff7f0e', linewidth=2, label='Média móvel (3 registros)')
+                ax.plot(dados['data_registo'], dados['peso'].rolling(7, min_periods=1).mean(), color='#ff7f0e', linewidth=2, label='Média móvel (7 registros)')
             ax.set_title('Evolução do peso no período')
             ax.set_ylabel('Peso (kg)')
             ax.set_xlabel('Data')
