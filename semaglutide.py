@@ -960,29 +960,43 @@ def gerar_grafico_doses(df_historico):
 
 
 def filtrar_registros_semanais(df_historico):
-    if df_historico.empty:
-        return df_historico.copy()
+    """Média do peso em blocos de 7 dias contados a partir do primeiro registro.
 
-    dados = df_historico.copy()
-    dados['data_registo'] = pd.to_datetime(dados['data_registo'])
-    dados = dados.sort_values('data_registo')
-    data_inicio = dados['data_registo'].iloc[0].normalize()
-    dias_desde_inicio = (dados['data_registo'].dt.normalize() - data_inicio).dt.days
-    registros_semanais = dias_desde_inicio.mod(7).eq(0)
-    if dias_desde_inicio.iloc[-1] % 7:
-        registros_semanais.iloc[-1] = True
-    return dados.loc[registros_semanais].copy()
+    Semana 1 = dias 1 a 7, semana 2 = dias 8 a 14, e assim por diante. Cada
+    semana é marcada no seu 7.º dia; a semana em andamento (ainda sem os 7 dias)
+    entra com a média parcial dos registros que já tem.
+    Devolve as colunas data_registo, peso (média), registros e semana_completa.
+    """
+    colunas = ['data_registo', 'peso', 'registros', 'semana_completa']
+    if df_historico.empty:
+        return pd.DataFrame(columns=colunas)
+
+    dados = df_historico[['data_registo', 'peso']].copy()
+    dados['data_registo'] = pd.to_datetime(dados['data_registo']).dt.normalize()
+    dados['peso'] = pd.to_numeric(dados['peso'], errors='coerce')
+    dados = dados.dropna(subset=['peso']).sort_values('data_registo')
+    if dados.empty:
+        return pd.DataFrame(columns=colunas)
+
+    data_inicio = dados['data_registo'].iloc[0]
+    ultimo_registro = dados['data_registo'].iloc[-1]
+    dados['semana'] = (dados['data_registo'] - data_inicio).dt.days // 7
+    semanas = dados.groupby('semana').agg(
+        peso=('peso', 'mean'),
+        registros=('peso', 'size'),
+        ultimo_registro_semana=('data_registo', 'max'),
+    ).reset_index()
+    fim_semana = data_inicio + pd.to_timedelta(semanas['semana'] * 7 + 6, unit='D')
+    semanas['semana_completa'] = fim_semana <= ultimo_registro
+    semanas['data_registo'] = fim_semana
+    return semanas[colunas].reset_index(drop=True)
 
 
 def filtrar_marcas_semanais_completas(df_semanal):
+    """Só as semanas com os 7 dias já transcorridos (base da projeção linear)."""
     if df_semanal.empty:
         return df_semanal.copy()
-
-    dados = df_semanal.copy().sort_values('data_registo')
-    dados['data_registo'] = pd.to_datetime(dados['data_registo'])
-    data_inicio = dados['data_registo'].iloc[0].normalize()
-    dias_desde_inicio = (dados['data_registo'].dt.normalize() - data_inicio).dt.days
-    return dados.loc[dias_desde_inicio.mod(7).eq(0)].copy()
+    return df_semanal.loc[df_semanal['semana_completa'].astype(bool)].copy()
 
 
 def calcular_imc(peso, altura_m):
@@ -997,18 +1011,35 @@ def gerar_grafico_semanal(
 ):
     datas = pd.to_datetime(df_semanal['data_registo'])
     pesos = df_semanal['peso']
-    fig, ax = plt.subplots(figsize=(10, 5))
+    fig, ax = plt.subplots(figsize=(12, 6))
     valores = pesos if altura_m is None else pesos / float(altura_m) ** 2
-    rotulo = "Peso (kg)" if altura_m is None else "IMC"
-    nome_serie = "Peso registrado" if altura_m is None else "IMC registrado"
+    rotulo = "Peso médio (kg)" if altura_m is None else "IMC médio"
+    nome_serie = (
+        "Média do peso na semana (7 dias)"
+        if altura_m is None
+        else "IMC médio na semana (7 dias)"
+    )
     ax.plot(datas, valores, marker='o', color='blue', label=nome_serie)
+    if 'semana_completa' in df_semanal and not df_semanal['semana_completa'].all():
+        parcial = ~df_semanal['semana_completa'].astype(bool).to_numpy()
+        ax.plot(
+            datas[parcial],
+            valores[parcial],
+            marker='o',
+            linestyle='none',
+            markersize=9,
+            markerfacecolor='white',
+            markeredgecolor='blue',
+            label='Semana em andamento (média parcial)',
+        )
     for data, valor in zip(datas, valores):
         ax.annotate(
-            f"{valor:.2f} kg" if altura_m is None else f"{valor:.1f}",
+            f"{valor:.2f}" if altura_m is None else f"{valor:.1f}",
             (data, valor),
             xytext=(0, 8),
             textcoords='offset points',
             ha='center',
+            fontsize=8,
         )
 
     datas_eixo = datas.tolist()
@@ -1048,24 +1079,22 @@ def gerar_grafico_semanal(
         )
         for data, valor in zip(datas_futuras, valores_futuros):
             ax.annotate(
-                f"{valor:.2f} kg" if altura_m is None else f"{valor:.1f}",
+                f"{valor:.2f}" if altura_m is None else f"{valor:.1f}",
                 (data, valor),
                 xytext=(0, -16),
                 textcoords='offset points',
                 ha='center',
+                fontsize=8,
+                color='darkorange',
             )
         datas_eixo.extend(datas_futuras.tolist())
 
-    datas_eixo = pd.DatetimeIndex(datas_eixo)
+    datas_eixo = pd.DatetimeIndex(sorted(set(datas_eixo)))
     ax.set_xticks(datas_eixo)
-    ax.set_xticklabels(datas_eixo.strftime('%d/%m/%Y'), rotation=45, ha='right')
-    titulo = "Histórico semanal do peso"
+    ax.set_xticklabels(datas_eixo.strftime('%d/%m/%y'), rotation=45, ha='right', fontsize=8)
+    titulo = "Média semanal do peso" if altura_m is None else "Média semanal do IMC"
     if semanas_projecao > 0:
         titulo += f" com projeção linear de {semanas_projecao} semanas"
-    if altura_m is not None:
-        titulo = "Evolução semanal do IMC"
-        if semanas_projecao > 0:
-            titulo += f" com previsão linear de {semanas_projecao} semanas"
     ax.set_title(titulo)
     ax.set_ylabel(rotulo)
     ax.set_xlabel("Data")
@@ -1812,8 +1841,14 @@ def exibir_estatisticas(df_historico, perfil):
     historico_semanal = filtrar_registros_semanais(df_historico)
     marcas_semanais_completas = filtrar_marcas_semanais_completas(historico_semanal)
     semanas_previsao = 4 if len(marcas_semanais_completas) > 1 else 0
-    st.subheader("Evolução semanal do peso com previsão")
-    st.caption("Este gráfico considera todo o histórico, independentemente do filtro de período acima.")
+    st.subheader("Média semanal do peso com previsão")
+    st.caption(
+        "Cada ponto é a média dos pesos registrados em 7 dias seguidos, contados a partir "
+        "do primeiro registro, e fica marcado no 7.º dia da semana. O círculo vazado é a "
+        "semana em andamento, com a média parcial dos dias já registrados; a projeção usa "
+        "só as semanas completas. Valores em kg. Este gráfico considera todo o histórico, "
+        "independentemente do filtro de período acima."
+    )
     st.pyplot(
         gerar_grafico_semanal(
             historico_semanal,
@@ -1826,7 +1861,7 @@ def exibir_estatisticas(df_historico, perfil):
         st.info("São necessárias pelo menos duas semanas completas para calcular a previsão linear.")
 
     if altura_m is not None:
-        st.subheader("Evolução semanal do IMC com previsão")
+        st.subheader("Média semanal do IMC com previsão")
         st.pyplot(
             gerar_grafico_semanal(
                 historico_semanal,
