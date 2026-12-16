@@ -6,6 +6,7 @@ from io import BytesIO
 from matplotlib.backends.backend_pdf import PdfPages
 import matplotlib.dates as mdates
 from matplotlib.ticker import FormatStrFormatter, MultipleLocator
+import plotly.graph_objects as go
 from supabase import create_client
 from supabase.lib.client_options import SyncClientOptions
 from sklearn.linear_model import HuberRegressor, LogisticRegression, Ridge
@@ -223,7 +224,8 @@ def criar_modelos_regressao():
     }
 
 
-def gerar_predicao_ml(df_historico, peso_inicial):
+def calcular_predicao_ml(df_historico, peso_inicial):
+    """Treina Ridge e Huber e calcula as projeções usadas nos gráficos da tela e do PDF."""
     df_historico = df_historico.copy().sort_values('data_registo')
     df_historico['data_registo'] = pd.to_datetime(df_historico['data_registo'])
     data_inicio = df_historico['data_registo'].min()
@@ -299,25 +301,55 @@ def gerar_predicao_ml(df_historico, peso_inicial):
         }
         for indice, dias in enumerate(dias_alvo)
     }
-    
-    # Geração do Gráfico
-    # Mais alto que os demais (marcas de 0,5 kg em toda a faixa de peso) e com
-    # proporção próxima à da página A4 deitada, onde o PDF reaproveita a figura.
-    fig, ax = plt.subplots(figsize=(11, 7.5))
-    ax.scatter(df_historico['data_registo'], y, color='black', label='Peso real', zorder=5)
-    estilos_modelos = {
-        "Ridge": ("blue", "Ridge polinomial"),
-        "Huber": ("#d97706", "Huber"),
-    }
     datas_alvo = df_historico['data_registo'].max() + pd.to_timedelta(
         dias_alvo,
         unit='D',
     )
-    for nome, modelo in modelos.items():
-        cor, rotulo = estilos_modelos[nome]
+    return {
+        'historico': df_historico,
+        'ajustes': {nome: modelo.predict(X) for nome, modelo in modelos.items()},
+        'datas_grafico': datas_grafico,
+        'predicoes_grafico': predicoes_grafico,
+        'margens_grafico': margens_grafico,
+        'datas_alvo': datas_alvo,
+        'predicoes_alvo': predicoes_alvo,
+        'peso_atual': peso_atual,
+        'perda_atual': perda_atual,
+        'projecoes': projecoes,
+    }
+
+
+ESTILOS_MODELOS_ML = {
+    "Ridge": ("blue", "Ridge polinomial"),
+    "Huber": ("#d97706", "Huber"),
+}
+# Gráfico interativo: preenchimento translúcido das faixas e cor escura dos rótulos.
+ESTILOS_FAIXAS_ML = {
+    "Ridge": ("rgba(0, 0, 255, 0.13)", "darkblue"),
+    "Huber": ("rgba(217, 119, 6, 0.18)", "#7c2d12"),
+}
+
+
+def gerar_predicao_ml(df_historico, peso_inicial):
+    """Versão em matplotlib (imagem estática), usada no PDF."""
+    calculo = calcular_predicao_ml(df_historico, peso_inicial)
+    df_historico = calculo['historico']
+    y = df_historico['peso']
+    datas_grafico = calculo['datas_grafico']
+    predicoes_grafico = calculo['predicoes_grafico']
+    margens_grafico = calculo['margens_grafico']
+    predicoes_alvo = calculo['predicoes_alvo']
+    datas_alvo = calculo['datas_alvo']
+
+    # Mais alto que os demais (marcas de 0,5 kg em toda a faixa de peso) e com
+    # proporção próxima à da página A4 deitada, onde o PDF reaproveita a figura.
+    fig, ax = plt.subplots(figsize=(11, 7.5))
+    ax.scatter(df_historico['data_registo'], y, color='black', label='Peso real', zorder=5)
+    for nome in ESTILOS_MODELOS_ML:
+        cor, rotulo = ESTILOS_MODELOS_ML[nome]
         ax.plot(
             df_historico['data_registo'],
-            modelo.predict(X),
+            calculo['ajustes'][nome],
             color=cor,
             linestyle='--',
             alpha=0.8,
@@ -364,7 +396,7 @@ def gerar_predicao_ml(df_historico, peso_inicial):
     ax.grid(True, alpha=0.3)
     fig.tight_layout()
 
-    return fig, peso_atual, perda_atual, projecoes
+    return fig, calculo['peso_atual'], calculo['perda_atual'], calculo['projecoes']
 
 
 def classificar_variacao_peso(variacao_kg):
@@ -635,6 +667,10 @@ def exibir_testes_ml(df_historico, perfil):
         st.info("Registre pesagens antes de executar a validação.")
         return
 
+    df_historico = filtrar_historico(df_historico, chave="periodo_testes_ml")
+    if df_historico.empty:
+        st.info("Não há registros no período selecionado.")
+        return
     dados = df_historico.copy().sort_values('data_registo').reset_index(drop=True)
     dados['data_registo'] = pd.to_datetime(dados['data_registo'])
     assinatura = (
@@ -694,10 +730,7 @@ def exibir_testes_ml(df_historico, perfil):
         "mediano de registros (limitada a 2–4 dias). As origens podem se sobrepor, "
         "portanto o teste é exploratório."
     )
-    st.pyplot(
-        gerar_grafico_comparacao_horizontes_ml(metricas),
-        clear_figure=True,
-    )
+    mostrar_grafico(grafico_horizontes_ml_plotly(metricas), "testes_ml_horizontes")
     metricas_exibicao = metricas.rename(columns={
         "Horizonte previsto (dias)": "Horizonte (dias)",
         "Horizonte real médio (dias)": "Horizonte observado médio (dias)",
@@ -959,6 +992,220 @@ def gerar_grafico_doses(df_historico):
     return fig
 
 
+# --- GRÁFICOS INTERATIVOS (TELA) ---
+# Na tela os gráficos são Plotly: zoom arrastando sobre a área, duplo clique para
+# voltar, clique na legenda para esconder ou mostrar séries e o botão de tela cheia
+# do Streamlit (canto superior direito do gráfico). O PDF continua usando as
+# versões em matplotlib acima, que geram imagens estáticas.
+CONFIG_PLOTLY = {
+    "displaylogo": False,
+    "modeBarButtonsToRemove": ["lasso2d", "select2d"],
+    "toImageButtonOptions": {"format": "png", "scale": 2},
+}
+COR_PESO = "#1f77b4"
+COR_MEDIA_MOVEL = "#ff7f0e"
+COR_PROJECAO = "orange"
+
+
+def estilizar_grafico(fig, titulo, titulo_y, altura=480, titulo_x="Data", eixo_data=True):
+    fig.update_layout(
+        title=titulo,
+        height=altura,
+        separators=",.",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        margin=dict(l=10, r=10, t=90, b=10),
+    )
+    fig.update_yaxes(title_text=titulo_y, showgrid=True)
+    fig.update_xaxes(title_text=titulo_x, showgrid=True)
+    if eixo_data:
+        fig.update_xaxes(tickformat="%d/%m/%y", hoverformat="%d/%m/%Y")
+    return fig
+
+
+def mostrar_grafico(fig, chave):
+    st.plotly_chart(fig, key=chave, config=CONFIG_PLOTLY)
+
+
+def grafico_peso_periodo_plotly(dados):
+    dados = dados.sort_values('data_registo')
+    datas = pd.to_datetime(dados['data_registo'])
+    fig = go.Figure()
+    fig.add_scatter(
+        x=datas, y=dados['peso'], mode='lines+markers', name='Peso registrado',
+        line=dict(color=COR_PESO), hovertemplate='%{x}<br>%{y:.1f} kg<extra></extra>',
+    )
+    if len(dados) >= 3:
+        fig.add_scatter(
+            x=datas, y=dados['peso'].rolling(3, min_periods=1).mean(), mode='lines',
+            name='Média móvel (3 registros)', line=dict(color=COR_MEDIA_MOVEL, width=3),
+            hovertemplate='%{x}<br>Média móvel: %{y:.2f} kg<extra></extra>',
+        )
+    return estilizar_grafico(fig, "Evolução do peso no período", "Peso (kg)", altura=430)
+
+
+def grafico_semanal_plotly(df_semanal, semanas_projecao=0, df_semanal_completo=None, altura_m=None):
+    fator = 1.0 if altura_m is None else 1.0 / float(altura_m) ** 2
+    formato = '.2f' if altura_m is None else '.1f'
+    unidade = ' kg' if altura_m is None else ''
+    nome = "Peso" if altura_m is None else "IMC"
+    datas = pd.to_datetime(df_semanal['data_registo'])
+    valores = df_semanal['peso'].astype(float) * fator
+    detalhes = np.stack([
+        pd.to_datetime(df_semanal['inicio_semana']).dt.strftime('%d/%m/%Y'),
+        datas.dt.strftime('%d/%m/%Y'),
+        df_semanal['registros'].astype(int).astype(str),
+    ], axis=-1)
+    fig = go.Figure()
+    fig.add_scatter(
+        x=datas, y=valores, mode='lines+markers+text', name=f"{nome} médio na semana (7 dias)",
+        line=dict(color='blue'), texttemplate=f'%{{y:{formato}}}', textposition='top center',
+        textfont=dict(size=10), customdata=detalhes,
+        hovertemplate=(
+            f'Semana de %{{customdata[0]}} a %{{customdata[1]}}<br>'
+            f'Média: %{{y:{formato}}}{unidade}<br>%{{customdata[2]}} registros<extra></extra>'
+        ),
+    )
+    parcial = ~df_semanal['semana_completa'].astype(bool).to_numpy()
+    if parcial.any():
+        fig.add_scatter(
+            x=datas[parcial], y=valores[parcial], mode='markers',
+            name='Semana em andamento (média parcial)', hoverinfo='skip',
+            marker=dict(symbol='circle-open', size=16, color='blue', line=dict(width=2)),
+        )
+    titulo = f"Média semanal do {'peso' if altura_m is None else 'IMC'}"
+    if semanas_projecao > 0 and df_semanal_completo is not None and len(df_semanal_completo) > 1:
+        datas_futuras, pesos_futuros = calcular_projecao_semanal(df_semanal_completo, semanas_projecao)
+        fig.add_scatter(
+            x=datas_futuras, y=np.asarray(pesos_futuros) * fator, mode='lines+markers+text',
+            name='Projeção linear', line=dict(color=COR_PROJECAO, dash='dash'),
+            texttemplate=f'%{{y:{formato}}}', textposition='bottom center',
+            textfont=dict(size=10, color='darkorange'),
+            hovertemplate=f'%{{x}}<br>Projeção: %{{y:{formato}}}{unidade}<extra></extra>',
+        )
+        titulo += f" com projeção linear de {semanas_projecao} semanas"
+    fig = estilizar_grafico(fig, titulo, "Peso médio (kg)" if altura_m is None else "IMC médio", altura=500)
+    fig.update_yaxes(range=_faixa_com_folga(valores, fig))
+    return fig
+
+
+def _faixa_com_folga(valores, fig):
+    """Faixa do eixo Y com espaço para os rótulos acima e abaixo dos pontos."""
+    todos = [np.asarray(valores, dtype=float)]
+    for trace in fig.data:
+        if trace.y is not None:
+            todos.append(np.asarray(trace.y, dtype=float))
+    todos = np.concatenate(todos)
+    minimo, maximo = float(np.nanmin(todos)), float(np.nanmax(todos))
+    folga = max((maximo - minimo) * 0.12, 0.3)
+    return [minimo - folga, maximo + folga]
+
+
+def grafico_predicao_plotly(calculo):
+    historico = calculo['historico']
+    datas = historico['data_registo']
+    fig = go.Figure()
+    fig.add_scatter(
+        x=datas, y=historico['peso'], mode='markers', name='Peso real',
+        marker=dict(color='black', size=7), hovertemplate='%{x}<br>%{y:.1f} kg<extra></extra>',
+    )
+    for nome, (cor, rotulo) in ESTILOS_MODELOS_ML.items():
+        previsto = calculo['predicoes_grafico'][nome]
+        margem = calculo['margens_grafico'][nome]
+        fig.add_scatter(
+            x=datas, y=calculo['ajustes'][nome], mode='lines', name=rotulo, legendgroup=nome,
+            line=dict(color=cor, dash='dash'), hovertemplate=f'%{{x}}<br>{nome}: %{{y:.2f}} kg<extra></extra>',
+        )
+        fig.add_scatter(
+            x=calculo['datas_grafico'], y=previsto + margem, mode='lines', legendgroup=nome,
+            line=dict(width=0, color=cor), showlegend=False, hoverinfo='skip',
+        )
+        preenchimento, cor_rotulo = ESTILOS_FAIXAS_ML[nome]
+        fig.add_scatter(
+            x=calculo['datas_grafico'], y=previsto - margem, mode='lines', legendgroup=nome,
+            line=dict(width=0, color=cor), fill='tonexty', fillcolor=preenchimento,
+            name=f'{nome}: faixa de erro crescente', hoverinfo='skip',
+        )
+        fig.add_scatter(
+            x=calculo['datas_grafico'], y=previsto, mode='lines', legendgroup=nome,
+            line=dict(color=cor, dash='dash', width=3), showlegend=False,
+            hovertemplate=f'%{{x}}<br>{nome}: %{{y:.2f}} kg<extra></extra>',
+        )
+        fig.add_scatter(
+            x=calculo['datas_alvo'], y=calculo['predicoes_alvo'][nome], mode='markers+text',
+            name=f'{nome}: projeções em 10, 20 e 30 dias', legendgroup=nome,
+            marker=dict(color=cor, size=10), texttemplate='%{y:.1f}',
+            textposition='top center' if nome == 'Ridge' else 'bottom center',
+            textfont=dict(color=cor_rotulo, size=12),
+            hovertemplate=f'%{{x}}<br>{nome}: %{{y:.2f}} kg<extra></extra>',
+        )
+    # Valores do eixo Y também à direita: um segundo eixo espelhado no primeiro.
+    fig.add_scatter(
+        x=datas, y=historico['peso'], yaxis='y2', mode='markers', opacity=0,
+        showlegend=False, hoverinfo='skip',
+    )
+    fig = estilizar_grafico(fig, "Evolução e projeção do peso", "Peso (kg)", altura=680)
+    fig.update_layout(
+        hovermode='closest',
+        yaxis=dict(dtick=0.5, tickformat='.1f'),
+        yaxis2=dict(overlaying='y', side='right', matches='y', dtick=0.5,
+                    tickformat='.1f', showgrid=False),
+        legend=dict(orientation='h', yanchor='top', y=-0.15, xanchor='left', x=0),
+        margin=dict(l=10, r=10, t=60, b=10),
+    )
+    return fig
+
+
+def grafico_doses_plotly(df_historico):
+    doses = df_historico.copy()
+    doses['data_registo'] = pd.to_datetime(doses['data_registo'])
+    doses = doses[doses['tomou_dose'] & (doses['quantidade_dose'] > 0)]
+    fig = go.Figure()
+    fig.add_bar(
+        x=doses['data_registo'], y=doses['quantidade_dose'], name='Dose',
+        marker_color='#2ca02c', width=86_400_000 * 0.8,
+        hovertemplate='%{x}<br>%{y:.2f} mg<extra></extra>',
+    )
+    return estilizar_grafico(fig, "Doses registradas ao longo do tratamento", "Dose (mg)", altura=380)
+
+
+def grafico_matriz_confusao_plotly(avaliacao):
+    matriz = avaliacao["matriz"].to_numpy()
+    classes = list(CLASSES_VARIACAO_PESO)
+    fig = go.Figure(go.Heatmap(
+        # zmax acima do máximo deixa as células mais claras e os números legíveis.
+        z=matriz, x=classes, y=classes, colorscale='Blues', showscale=False,
+        zmin=0, zmax=max(1, int(matriz.max())) * 1.6,
+        text=matriz, texttemplate='%{text}', textfont=dict(size=16),
+        hovertemplate='Real: %{y}<br>Prevista: %{x}<br>%{z} casos<extra></extra>',
+    ))
+    fig = estilizar_grafico(
+        fig,
+        "LogisticRegression — matriz de confusão (acurácia "
+        f"{avaliacao['metricas']['acuracia']:.1%})".replace('.', ','),
+        "Classe real", altura=460, titulo_x="Classe prevista", eixo_data=False,
+    )
+    fig.update_yaxes(autorange='reversed', showgrid=False)
+    fig.update_xaxes(showgrid=False)
+    return fig
+
+
+def grafico_horizontes_ml_plotly(metricas):
+    fig = go.Figure()
+    for nome, dados_modelo in metricas.groupby("Modelo", sort=False):
+        erros = dados_modelo.set_index("Horizonte previsto (dias)")["MAE (kg)"].reindex(HORIZONTES_TESTE_ML)
+        fig.add_scatter(
+            x=list(HORIZONTES_TESTE_ML), y=erros.to_numpy(dtype=float), mode='lines+markers',
+            name=nome, line=dict(width=3),
+            hovertemplate=f'{nome}<br>%{{x}} dias: %{{y:.3f}} kg<extra></extra>',
+        )
+    fig = estilizar_grafico(
+        fig, "Erro médio absoluto por horizonte — validação cronológica", "MAE (kg)",
+        altura=450, titulo_x="Horizonte previsto (dias)", eixo_data=False,
+    )
+    fig.update_xaxes(tickvals=list(HORIZONTES_TESTE_ML))
+    return fig
+
+
 def filtrar_registros_semanais(df_historico):
     """Média do peso em blocos de 7 dias contados a partir do primeiro registro.
 
@@ -967,7 +1214,7 @@ def filtrar_registros_semanais(df_historico):
     entra com a média parcial dos registros que já tem.
     Devolve as colunas data_registo, peso (média), registros e semana_completa.
     """
-    colunas = ['data_registo', 'peso', 'registros', 'semana_completa']
+    colunas = ['data_registo', 'peso', 'registros', 'semana_completa', 'inicio_semana']
     if df_historico.empty:
         return pd.DataFrame(columns=colunas)
 
@@ -989,6 +1236,7 @@ def filtrar_registros_semanais(df_historico):
     fim_semana = data_inicio + pd.to_timedelta(semanas['semana'] * 7 + 6, unit='D')
     semanas['semana_completa'] = fim_semana <= ultimo_registro
     semanas['data_registo'] = fim_semana
+    semanas['inicio_semana'] = fim_semana - pd.Timedelta(days=6)
     return semanas[colunas].reset_index(drop=True)
 
 
@@ -1001,6 +1249,26 @@ def filtrar_marcas_semanais_completas(df_semanal):
 
 def calcular_imc(peso, altura_m):
     return float(peso) / float(altura_m) ** 2
+
+
+def calcular_projecao_semanal(df_semanal_completo, semanas_projecao):
+    """Reta ajustada às médias das semanas completas, prolongada semana a semana."""
+    datas_ajuste = pd.to_datetime(
+        df_semanal_completo['data_registo']
+    ).reset_index(drop=True)
+    pesos_ajuste = df_semanal_completo['peso'].to_numpy(dtype=float)
+    dias_historicos = (datas_ajuste - datas_ajuste.iloc[0]).dt.days.to_numpy(dtype=float)
+    inclinacao, intercepto = np.polyfit(dias_historicos, pesos_ajuste, 1)
+    datas_futuras = pd.DatetimeIndex(
+        [
+            datas_ajuste.iloc[-1] + pd.Timedelta(days=7 * semana)
+            for semana in range(1, semanas_projecao + 1)
+        ]
+    )
+    dias_futuros_desde_inicio = (
+        datas_futuras - datas_ajuste.iloc[0]
+    ).days.to_numpy(dtype=float)
+    return datas_futuras, inclinacao * dias_futuros_desde_inicio + intercepto
 
 
 def gerar_grafico_semanal(
@@ -1044,26 +1312,10 @@ def gerar_grafico_semanal(
 
     datas_eixo = datas.tolist()
     if semanas_projecao > 0 and df_semanal_completo is not None:
-        datas_ajuste = pd.to_datetime(
-            df_semanal_completo['data_registo']
-        ).reset_index(drop=True)
-        pesos_ajuste = df_semanal_completo['peso'].to_numpy(dtype=float)
-        dias_historicos = (datas_ajuste - datas_ajuste.iloc[0]).dt.days.to_numpy(dtype=float)
-        inclinacao, intercepto = np.polyfit(
-            dias_historicos,
-            pesos_ajuste,
-            1,
+        datas_futuras, pesos_futuros = calcular_projecao_semanal(
+            df_semanal_completo,
+            semanas_projecao,
         )
-        datas_futuras = pd.DatetimeIndex(
-            [
-                datas_ajuste.iloc[-1] + pd.Timedelta(days=7 * semana)
-                for semana in range(1, semanas_projecao + 1)
-            ]
-        )
-        dias_futuros_desde_inicio = (
-            datas_futuras - datas_ajuste.iloc[0]
-        ).days.to_numpy(dtype=float)
-        pesos_futuros = inclinacao * dias_futuros_desde_inicio + intercepto
         valores_futuros = (
             pesos_futuros
             if altura_m is None
@@ -1826,19 +2078,16 @@ def exibir_estatisticas(df_historico, perfil):
             "substitui avaliação profissional."
         )
 
+    st.caption(
+        "Os gráficos abaixo seguem o filtro de período acima. Neles é possível ampliar "
+        "uma área arrastando o mouse, voltar com duplo clique, esconder ou mostrar séries "
+        "clicando na legenda e abrir em tela cheia pelo ícone no canto superior direito "
+        "de cada gráfico."
+    )
     st.subheader("Evolução do peso no período")
-    fig, ax = plt.subplots(figsize=(10, 4))
-    ax.plot(dados['data_registo'], dados['peso'], marker='o', color='#1f77b4', label='Peso registrado')
-    if len(dados) >= 3:
-        ax.plot(dados['data_registo'], dados['peso'].rolling(3, min_periods=1).mean(), color='#ff7f0e', linewidth=2, label='Média móvel (3 registros)')
-    ax.set_ylabel("Peso (kg)")
-    ax.set_xlabel("Data")
-    ax.grid(True, alpha=0.25)
-    ax.legend()
-    fig.autofmt_xdate()
-    st.pyplot(fig, clear_figure=True)
+    mostrar_grafico(grafico_peso_periodo_plotly(dados), "estatisticas_peso_periodo")
 
-    historico_semanal = filtrar_registros_semanais(df_historico)
+    historico_semanal = filtrar_registros_semanais(dados)
     marcas_semanais_completas = filtrar_marcas_semanais_completas(historico_semanal)
     semanas_previsao = 4 if len(marcas_semanais_completas) > 1 else 0
     st.subheader("Média semanal do peso com previsão")
@@ -1846,30 +2095,30 @@ def exibir_estatisticas(df_historico, perfil):
         "Cada ponto é a média dos pesos registrados em 7 dias seguidos, contados a partir "
         "do primeiro registro, e fica marcado no 7.º dia da semana. O círculo vazado é a "
         "semana em andamento, com a média parcial dos dias já registrados; a projeção usa "
-        "só as semanas completas. Valores em kg. Este gráfico considera todo o histórico, "
-        "independentemente do filtro de período acima."
+        "só as semanas completas. Valores em kg. Com um filtro de período, as semanas "
+        "são contadas a partir do primeiro registro do período."
     )
-    st.pyplot(
-        gerar_grafico_semanal(
+    mostrar_grafico(
+        grafico_semanal_plotly(
             historico_semanal,
             semanas_projecao=semanas_previsao,
             df_semanal_completo=marcas_semanais_completas,
         ),
-        clear_figure=True,
+        "estatisticas_peso_semanal",
     )
     if semanas_previsao == 0:
         st.info("São necessárias pelo menos duas semanas completas para calcular a previsão linear.")
 
     if altura_m is not None:
         st.subheader("Média semanal do IMC com previsão")
-        st.pyplot(
-            gerar_grafico_semanal(
+        mostrar_grafico(
+            grafico_semanal_plotly(
                 historico_semanal,
                 semanas_projecao=semanas_previsao,
                 df_semanal_completo=marcas_semanais_completas,
                 altura_m=altura_m,
             ),
-            clear_figure=True,
+            "estatisticas_imc_semanal",
         )
         st.caption(
             "A previsão prolonga linearmente a tendência semanal observada; "
@@ -1877,15 +2126,12 @@ def exibir_estatisticas(df_historico, perfil):
         )
 
     st.subheader("Análise preditiva e histórico")
-    if len(df_historico) > 3:
-        figura_predicao, _, _, _ = gerar_predicao_ml(
-            df_historico,
-            peso_inicial,
-        )
+    if len(dados) > 3:
+        calculo_predicao = calcular_predicao_ml(dados, peso_inicial)
         treino_realizado = True
-        st.pyplot(figura_predicao, clear_figure=True)
+        mostrar_grafico(grafico_predicao_plotly(calculo_predicao), "estatisticas_predicao")
         st.caption(
-            "O treino é recalculado com as datas e os pesos de todo o histórico deste perfil. "
+            "O treino é recalculado com as datas e os pesos do período selecionado. "
             "O registro de dose dispara a atualização, mas a dose não é variável do modelo. "
             "As faixas sombreadas aumentam com o horizonte: o RMSE residual é escalado pela "
             "raiz do número estimado de intervalos de pesagem futuros. São uma referência "
@@ -1895,7 +2141,7 @@ def exibir_estatisticas(df_historico, perfil):
     else:
         treino_realizado = False
         st.info(
-            "São necessários pelo menos quatro registros de peso para exibir "
+            "São necessários pelo menos quatro registros de peso no período para exibir "
             "a análise preditiva."
         )
     exibir_status_retreino_ml(perfil['id'], df_historico, treino_realizado)
@@ -1905,10 +2151,10 @@ def exibir_estatisticas(df_historico, perfil):
     if dados_doses.empty:
         st.info("Não há doses registradas no período selecionado.")
     else:
-        st.pyplot(gerar_grafico_doses(dados), clear_figure=True)
+        mostrar_grafico(grafico_doses_plotly(dados), "estatisticas_doses")
 
     st.subheader("Comparação dos modelos de previsão de peso")
-    avaliacao_regressoes = avaliar_regressores_ml(df_historico)
+    avaliacao_regressoes = avaliar_regressores_ml(dados)
     if avaliacao_regressoes is None:
         st.info(
             "São necessárias pelo menos seis pesagens para comparar os modelos "
@@ -1927,7 +2173,7 @@ def exibir_estatisticas(df_historico, perfil):
             hide_index=True,
         )
 
-    avaliacao_classificacao = avaliar_classificador_tendencia_ml(df_historico)
+    avaliacao_classificacao = avaliar_classificador_tendencia_ml(dados)
     st.subheader("Classificação da tendência — LogisticRegression")
     if avaliacao_classificacao is None:
         st.info(
@@ -1955,9 +2201,9 @@ def exibir_estatisticas(df_historico, perfil):
             use_container_width=True,
             hide_index=True,
         )
-        st.pyplot(
-            gerar_grafico_matriz_confusao(avaliacao_classificacao),
-            clear_figure=True,
+        mostrar_grafico(
+            grafico_matriz_confusao_plotly(avaliacao_classificacao),
+            "estatisticas_matriz_confusao",
         )
 
     exibir_download_pdf(
@@ -2107,13 +2353,14 @@ else:
     st.subheader("🧠 Análise preditiva e histórico")
 
     treino_realizado = False
-    if len(df) > 3:
-        fig, peso_atual, perda_atual, projecoes = gerar_predicao_ml(
-            df,
-            perfil['peso_inicial'],
-        )
+    df_graficos = filtrar_historico(df, chave="periodo_registro") if not df.empty else df
+    if len(df_graficos) > 3:
+        calculo_predicao = calcular_predicao_ml(df_graficos, perfil['peso_inicial'])
+        peso_atual = calculo_predicao['peso_atual']
+        perda_atual = calculo_predicao['perda_atual']
+        projecoes = calculo_predicao['projecoes']
         treino_realizado = True
-        st.pyplot(fig)
+        mostrar_grafico(grafico_predicao_plotly(calculo_predicao), "registro_predicao")
 
         st.caption("Percentuais calculados em relação ao peso inicial informado no perfil.")
         st.caption("As projeções são estatísticas e não substituem orientação médica.")
@@ -2132,9 +2379,9 @@ else:
         col_met4.caption(f"{perfil['peso_inicial'] - projecoes[30]['peso']:.1f} kg")
 
         st.subheader("💉 Histórico de doses")
-        df_doses = df[df['tomou_dose'] & (df['quantidade_dose'] > 0)]
+        df_doses = df_graficos[df_graficos['tomou_dose'] & (df_graficos['quantidade_dose'] > 0)]
         if not df_doses.empty:
-            st.pyplot(gerar_grafico_doses(df), clear_figure=True)
+            mostrar_grafico(grafico_doses_plotly(df_graficos), "registro_doses")
         else:
             st.info("Ainda não há doses registradas para exibir neste gráfico.")
 
@@ -2146,7 +2393,10 @@ else:
         else:
             st.warning("🟠 Ritmo projetado lento (abaixo da referência clínica)")
     else:
-        st.info("Continue registrando seu peso por mais alguns dias para a IA calcular uma curva personalizada.")
+        if len(df) > 3:
+            st.info("São necessários pelo menos quatro registros de peso no período selecionado.")
+        else:
+            st.info("Continue registrando seu peso por mais alguns dias para a IA calcular uma curva personalizada.")
 
     exibir_status_retreino_ml(perfil['id'], df, treino_realizado)
 
