@@ -323,11 +323,6 @@ ESTILOS_MODELOS_ML = {
     "Ridge": ("blue", "Ridge polinomial"),
     "Huber": ("#d97706", "Huber"),
 }
-# Gráfico interativo: preenchimento translúcido das faixas e cor escura dos rótulos.
-ESTILOS_FAIXAS_ML = {
-    "Ridge": ("rgba(0, 0, 255, 0.13)", "darkblue"),
-    "Huber": ("rgba(217, 119, 6, 0.18)", "#7c2d12"),
-}
 
 
 def gerar_predicao_ml(df_historico, peso_inicial):
@@ -1003,6 +998,37 @@ CONFIG_PLOTLY = {
     "toImageButtonOptions": {"format": "png", "scale": 2},
 }
 COR_PESO = "#1f77b4"
+# Cores que dependem do tema (claro/escuro) do app. Quando o Streamlit ainda não
+# informou o tema (pode acontecer no primeiro carregamento), usa-se a paleta
+# neutra, legível nos dois fundos.
+PALETAS_TEMA = {
+    "light": {
+        "pontos": dict(color="black", size=7),
+        "linha_semanal": "blue",
+        "Ridge": {"linha": "blue", "faixa": "rgba(0, 0, 255, 0.13)", "rotulo": "darkblue"},
+        "Huber": {"linha": "#d97706", "faixa": "rgba(217, 119, 6, 0.18)", "rotulo": "#7c2d12"},
+    },
+    "dark": {
+        "pontos": dict(color="white", size=7),
+        "linha_semanal": "#60a5fa",
+        "Ridge": {"linha": "#60a5fa", "faixa": "rgba(96, 165, 250, 0.22)", "rotulo": "#bfdbfe"},
+        "Huber": {"linha": "#f59e0b", "faixa": "rgba(245, 158, 11, 0.22)", "rotulo": "#fde68a"},
+    },
+    "neutro": {
+        "pontos": dict(color="white", size=8, line=dict(color="black", width=1.5)),
+        "linha_semanal": "#3b82f6",
+        "Ridge": {"linha": "#3b82f6", "faixa": "rgba(59, 130, 246, 0.18)", "rotulo": "#3b82f6"},
+        "Huber": {"linha": "#d97706", "faixa": "rgba(217, 119, 6, 0.20)", "rotulo": "#d97706"},
+    },
+}
+
+
+def paleta_grafico():
+    try:
+        tipo = st.context.theme.type
+    except Exception:
+        tipo = None
+    return PALETAS_TEMA.get(tipo, PALETAS_TEMA["neutro"])
 COR_MEDIA_MOVEL = "#ff7f0e"
 COR_PROJECAO = "orange"
 
@@ -1079,10 +1105,11 @@ def grafico_semanal_plotly(df_semanal, semanas_projecao=0, df_semanal_completo=N
         datas.dt.strftime('%d/%m/%Y'),
         df_semanal['registros'].astype(int).astype(str),
     ], axis=-1)
+    paleta = paleta_grafico()
     fig = go.Figure()
     fig.add_scatter(
         x=datas, y=valores, mode='lines+markers+text', name=f"{nome} médio na semana (7 dias)",
-        line=dict(color='blue'), texttemplate=f'%{{y:{formato}}}', textposition='top center',
+        line=dict(color=paleta['linha_semanal']), texttemplate=f'%{{y:{formato}}}', textposition='top center',
         textfont=dict(size=10), customdata=detalhes,
         hovertemplate=(
             f'Semana de %{{customdata[0]}} a %{{customdata[1]}}<br>'
@@ -1094,7 +1121,7 @@ def grafico_semanal_plotly(df_semanal, semanas_projecao=0, df_semanal_completo=N
         fig.add_scatter(
             x=datas[parcial], y=valores[parcial], mode='markers',
             name='Semana em andamento (média parcial)', hoverinfo='skip',
-            marker=dict(symbol='circle-open', size=16, color='blue', line=dict(width=2)),
+            marker=dict(symbol='circle-open', size=16, color=paleta['linha_semanal'], line=dict(width=2)),
         )
     titulo = f"Média semanal do {'peso' if altura_m is None else 'IMC'}"
     if semanas_projecao > 0 and df_semanal_completo is not None and len(df_semanal_completo) > 1:
@@ -1127,12 +1154,14 @@ def _faixa_com_folga(valores, fig):
 def grafico_predicao_plotly(calculo):
     historico = calculo['historico']
     datas = historico['data_registo']
+    paleta = paleta_grafico()
     fig = go.Figure()
     fig.add_scatter(
         x=datas, y=historico['peso'], mode='markers', name='Peso real',
-        marker=dict(color='black', size=7), hovertemplate='%{x}<br>%{y:.1f} kg<extra></extra>',
+        marker=paleta['pontos'], hovertemplate='%{x}<br>%{y:.1f} kg<extra></extra>',
     )
-    for nome, (cor, rotulo) in ESTILOS_MODELOS_ML.items():
+    for nome, (_, rotulo) in ESTILOS_MODELOS_ML.items():
+        cor = paleta[nome]['linha']
         previsto = calculo['predicoes_grafico'][nome]
         margem = calculo['margens_grafico'][nome]
         fig.add_scatter(
@@ -1143,7 +1172,7 @@ def grafico_predicao_plotly(calculo):
             x=calculo['datas_grafico'], y=previsto + margem, mode='lines', legendgroup=nome,
             line=dict(width=0, color=cor), showlegend=False, hoverinfo='skip',
         )
-        preenchimento, cor_rotulo = ESTILOS_FAIXAS_ML[nome]
+        preenchimento, cor_rotulo = paleta[nome]['faixa'], paleta[nome]['rotulo']
         fig.add_scatter(
             x=calculo['datas_grafico'], y=previsto - margem, mode='lines', legendgroup=nome,
             line=dict(width=0, color=cor), fill='tonexty', fillcolor=preenchimento,
