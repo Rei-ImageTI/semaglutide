@@ -316,6 +316,8 @@ def calcular_predicao_ml(df_historico, peso_inicial):
         'peso_atual': peso_atual,
         'perda_atual': perda_atual,
         'projecoes': projecoes,
+        'modelos': modelos,
+        'data_inicio': data_inicio,
     }
 
 
@@ -1112,7 +1114,13 @@ def grafico_peso_periodo_plotly(dados, df_semanal=None):
     return estilizar_grafico(fig, "Evolução do peso no período", "Peso (kg)", altura=430)
 
 
-def grafico_semanal_plotly(df_semanal, semanas_projecao=0, df_semanal_completo=None, altura_m=None):
+def grafico_semanal_plotly(
+    df_semanal,
+    semanas_projecao=0,
+    df_semanal_completo=None,
+    altura_m=None,
+    calculo_ml=None,
+):
     fator = 1.0 if altura_m is None else 1.0 / float(altura_m) ** 2
     formato = '.2f' if altura_m is None else '.1f'
     unidade = ' kg' if altura_m is None else ''
@@ -1145,16 +1153,22 @@ def grafico_semanal_plotly(df_semanal, semanas_projecao=0, df_semanal_completo=N
             marker=dict(symbol='circle-open', size=16, color=paleta['linha_semanal'], line=dict(width=2)),
         )
     titulo = f"Média semanal do {'peso' if altura_m is None else 'IMC'}"
-    if semanas_projecao > 0 and df_semanal_completo is not None and len(df_semanal_completo) > 1:
-        datas_futuras, pesos_futuros = calcular_projecao_semanal(df_semanal_completo, semanas_projecao)
+    if (
+        semanas_projecao > 0 and calculo_ml is not None
+        and df_semanal_completo is not None and len(df_semanal_completo) > 0
+    ):
+        datas_futuras, pesos_futuros = calcular_projecao_semanal(
+            df_semanal_completo, semanas_projecao, calculo_ml,
+        )
         fig.add_scatter(
             x=datas_futuras, y=np.asarray(pesos_futuros) * fator, mode='lines+markers+text',
-            name='Projeção linear', line=dict(color=COR_PROJECAO, dash='dash'),
+            name=f'Projeção ({MODELO_PROJECAO_SEMANAL} polinomial)',
+            line=dict(color=COR_PROJECAO, dash='dash'),
             texttemplate=f'%{{y:{formato}}}', textposition='bottom center',
             textfont=dict(size=10, color='darkorange'),
             hovertemplate=f'%{{x}}<br>Projeção: %{{y:{formato}}}{unidade}<extra></extra>',
         )
-        titulo += f" com projeção linear de {semanas_projecao} semanas"
+        titulo += f" com projeção de {semanas_projecao} semanas ({MODELO_PROJECAO_SEMANAL})"
     fig = estilizar_grafico(fig, titulo, "Peso médio (kg)" if altura_m is None else "IMC médio", altura=500)
     fig.update_yaxes(range=_faixa_com_folga(valores, fig))
     return fig
@@ -1367,7 +1381,7 @@ def semanas_no_periodo(df_semanal, dados_periodo):
 
 
 def filtrar_marcas_semanais_completas(df_semanal):
-    """Só as semanas com os 7 dias já transcorridos (base da projeção linear)."""
+    """Só as semanas com os 7 dias já transcorridos (referência para a projeção)."""
     if df_semanal.empty:
         return df_semanal.copy()
     return df_semanal.loc[df_semanal['semana_completa'].astype(bool)].copy()
@@ -1377,24 +1391,27 @@ def calcular_imc(peso, altura_m):
     return float(peso) / float(altura_m) ** 2
 
 
-def calcular_projecao_semanal(df_semanal_completo, semanas_projecao):
-    """Reta ajustada às médias das semanas completas, prolongada semana a semana."""
-    datas_ajuste = pd.to_datetime(
-        df_semanal_completo['data_registo']
-    ).reset_index(drop=True)
-    pesos_ajuste = df_semanal_completo['peso'].to_numpy(dtype=float)
-    dias_historicos = (datas_ajuste - datas_ajuste.iloc[0]).dt.days.to_numpy(dtype=float)
-    inclinacao, intercepto = np.polyfit(dias_historicos, pesos_ajuste, 1)
-    datas_futuras = pd.DatetimeIndex(
-        [
-            datas_ajuste.iloc[-1] + pd.Timedelta(days=7 * semana)
-            for semana in range(1, semanas_projecao + 1)
-        ]
-    )
-    dias_futuros_desde_inicio = (
-        datas_futuras - datas_ajuste.iloc[0]
-    ).days.to_numpy(dtype=float)
-    return datas_futuras, inclinacao * dias_futuros_desde_inicio + intercepto
+MODELO_PROJECAO_SEMANAL = "Ridge"
+
+
+def calcular_projecao_semanal(df_semanal_completo, semanas_projecao, calculo_ml):
+    """Média semanal projetada pelo mesmo modelo de ML da Análise preditiva (Ridge).
+
+    As semanas projetadas são as seguintes à última semana completa. Para cada
+    uma, o modelo prevê o peso de cada um dos 7 dias e a projeção é a média
+    dessas previsões, do mesmo jeito que a média semanal observada.
+    """
+    modelo = calculo_ml['modelos'][MODELO_PROJECAO_SEMANAL]
+    fim_ultima = pd.to_datetime(df_semanal_completo['data_registo']).max()
+    datas_futuras, pesos_futuros = [], []
+    for semana in range(1, semanas_projecao + 1):
+        dias = fim_ultima + pd.to_timedelta(np.arange(7 * (semana - 1) + 1, 7 * semana + 1), unit='D')
+        entrada = pd.DataFrame({
+            'Dias_Tratamento': (dias - calculo_ml['data_inicio']).days.to_numpy(),
+        })
+        datas_futuras.append(dias[-1])
+        pesos_futuros.append(float(np.mean(modelo.predict(entrada))))
+    return pd.DatetimeIndex(datas_futuras), np.asarray(pesos_futuros)
 
 
 def gerar_grafico_semanal(
@@ -1402,6 +1419,7 @@ def gerar_grafico_semanal(
     semanas_projecao=0,
     df_semanal_completo=None,
     altura_m=None,
+    calculo_ml=None,
 ):
     datas = pd.to_datetime(df_semanal['data_registo'])
     pesos = df_semanal['peso']
@@ -1437,10 +1455,15 @@ def gerar_grafico_semanal(
         )
 
     datas_eixo = datas.tolist()
-    if semanas_projecao > 0 and df_semanal_completo is not None:
+    projetar = (
+        semanas_projecao > 0 and calculo_ml is not None
+        and df_semanal_completo is not None and len(df_semanal_completo) > 0
+    )
+    if projetar:
         datas_futuras, pesos_futuros = calcular_projecao_semanal(
             df_semanal_completo,
             semanas_projecao,
+            calculo_ml,
         )
         valores_futuros = (
             pesos_futuros
@@ -1453,7 +1476,7 @@ def gerar_grafico_semanal(
             marker='o',
             linestyle='--',
             color='orange',
-            label='Projeção linear',
+            label=f'Projeção ({MODELO_PROJECAO_SEMANAL} polinomial)',
         )
         for data, valor in zip(datas_futuras, valores_futuros):
             ax.annotate(
@@ -1471,8 +1494,8 @@ def gerar_grafico_semanal(
     ax.set_xticks(datas_eixo)
     ax.set_xticklabels(datas_eixo.strftime('%d/%m/%y'), rotation=45, ha='right', fontsize=8)
     titulo = "Média semanal do peso" if altura_m is None else "Média semanal do IMC"
-    if semanas_projecao > 0:
-        titulo += f" com projeção linear de {semanas_projecao} semanas"
+    if projetar:
+        titulo += f" com projeção de {semanas_projecao} semanas ({MODELO_PROJECAO_SEMANAL})"
     ax.set_title(titulo)
     ax.set_ylabel(rotulo)
     ax.set_xlabel("Data")
@@ -1733,11 +1756,16 @@ def gerar_pdf_historico(
 
             semanal = filtrar_registros_semanais(historico_completo)
             semanal_completo = filtrar_marcas_semanais_completas(semanal)
-            semanas_projecao = 4 if len(semanal_completo) > 1 else 0
+            calculo_ml_semanal = (
+                calcular_predicao_ml(historico_completo, peso_inicial)
+                if len(historico_completo) > 3 else None
+            )
+            semanas_projecao = 4 if calculo_ml_semanal and len(semanal_completo) > 0 else 0
             figura_semanal = gerar_grafico_semanal(
                 semanal,
                 semanas_projecao=semanas_projecao,
                 df_semanal_completo=semanal_completo,
+                calculo_ml=calculo_ml_semanal,
             )
             salvar_grafico_a4(pdf, figura_semanal)
 
@@ -1747,6 +1775,7 @@ def gerar_pdf_historico(
                     semanas_projecao=semanas_projecao,
                     df_semanal_completo=semanal_completo,
                     altura_m=altura_m,
+                    calculo_ml=calculo_ml_semanal,
                 )
                 salvar_grafico_a4(pdf, figura_imc_semanal)
 
@@ -2236,26 +2265,33 @@ def exibir_estatisticas(df_historico, perfil):
     )
 
     marcas_semanais_completas = filtrar_marcas_semanais_completas(historico_semanal)
-    semanas_previsao = 4 if len(marcas_semanais_completas) > 1 else 0
+    # Mesmo modelo da "Análise preditiva e histórico", treinado com o período filtrado.
+    calculo_predicao = calcular_predicao_ml(dados, peso_inicial) if len(dados) > 3 else None
+    semanas_previsao = 4 if calculo_predicao and len(marcas_semanais_completas) > 0 else 0
     st.subheader("Média semanal do peso com previsão")
     st.caption(
         "Cada ponto é a média do peso numa semana do tratamento: 7 dias contados a partir "
         "do dia da primeira dose, para coincidir com os dias de aplicação. Dias sem pesagem "
         "entram com o valor estimado pela média dos registros vizinhos. O ponto fica no "
         "7.º dia da semana; o círculo vazado marca uma semana incompleta (por exemplo, a "
-        "em andamento), com a média parcial. A projeção usa só as semanas completas. "
-        "Valores em kg."
+        "em andamento), com a média parcial. A projeção usa o mesmo modelo de ML da "
+        "\"Análise preditiva e histórico\" (Ridge polinomial): para cada semana seguinte à "
+        "última completa, é a média das previsões diárias dos seus 7 dias. Valores em kg."
     )
     mostrar_grafico(
         grafico_semanal_plotly(
             historico_semanal,
             semanas_projecao=semanas_previsao,
             df_semanal_completo=marcas_semanais_completas,
+            calculo_ml=calculo_predicao,
         ),
         "estatisticas_peso_semanal",
     )
     if semanas_previsao == 0:
-        st.info("São necessárias pelo menos duas semanas completas para calcular a previsão linear.")
+        st.info(
+            "A projeção aparece quando houver pelo menos quatro pesagens e uma semana "
+            "completa no período."
+        )
 
     if altura_m is not None:
         st.subheader("Média semanal do IMC com previsão")
@@ -2265,17 +2301,17 @@ def exibir_estatisticas(df_historico, perfil):
                 semanas_projecao=semanas_previsao,
                 df_semanal_completo=marcas_semanais_completas,
                 altura_m=altura_m,
+                calculo_ml=calculo_predicao,
             ),
             "estatisticas_imc_semanal",
         )
         st.caption(
-            "A previsão prolonga linearmente a tendência semanal observada; "
-            "não é uma previsão clínica nem considera mudanças futuras."
+            "A projeção do IMC usa as mesmas previsões do peso (Ridge polinomial), "
+            "divididas pelo quadrado da altura. É estatística, não uma previsão clínica."
         )
 
     st.subheader("Análise preditiva e histórico")
-    if len(dados) > 3:
-        calculo_predicao = calcular_predicao_ml(dados, peso_inicial)
+    if calculo_predicao is not None:
         treino_realizado = True
         mostrar_grafico(grafico_predicao_plotly(calculo_predicao), "estatisticas_predicao")
         st.caption(
