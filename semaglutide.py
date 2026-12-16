@@ -1076,7 +1076,25 @@ def mostrar_grafico(fig, chave):
     st.plotly_chart(fig, key=chave, config=CONFIG_PLOTLY)
 
 
-def grafico_peso_periodo_plotly(dados):
+def segmentos_media_semanal(df_semanal):
+    """Coordenadas de um traço horizontal por semana, do 1.º ao 7.º dia."""
+    xs, ys, textos = [], [], []
+    for _, semana in df_semanal.iterrows():
+        inicio = pd.Timestamp(semana['inicio_semana'])
+        fim = pd.Timestamp(semana['data_registo']) + pd.Timedelta(hours=23, minutes=59)
+        descricao = (
+            f"Semana de {inicio:%d/%m/%Y} a {pd.Timestamp(semana['data_registo']):%d/%m/%Y}<br>"
+            f"Média: {semana['peso']:.2f} kg".replace('.', ',')
+            + f"<br>{int(semana['registros'])} dias com pesagem, "
+            f"{int(semana['dias_estimados'])} estimados pelos vizinhos"
+        )
+        xs += [inicio, fim, None]
+        ys += [semana['peso'], semana['peso'], None]
+        textos += [descricao, descricao, None]
+    return xs, ys, textos
+
+
+def grafico_peso_periodo_plotly(dados, df_semanal=None):
     dados = dados.sort_values('data_registo')
     datas = pd.to_datetime(dados['data_registo'])
     fig = go.Figure()
@@ -1084,11 +1102,12 @@ def grafico_peso_periodo_plotly(dados):
         x=datas, y=dados['peso'], mode='lines+markers', name='Peso registrado',
         line=dict(color=COR_PESO), hovertemplate='%{x}<br>%{y:.1f} kg<extra></extra>',
     )
-    if len(dados) >= 3:
+    if df_semanal is not None and not df_semanal.empty:
+        xs, ys, textos = segmentos_media_semanal(df_semanal)
         fig.add_scatter(
-            x=datas, y=dados['peso'].rolling(7, min_periods=1).mean(), mode='lines',
-            name='Média móvel (7 registros)', line=dict(color=COR_MEDIA_MOVEL, width=3),
-            hovertemplate='%{x}<br>Média móvel: %{y:.2f} kg<extra></extra>',
+            x=xs, y=ys, mode='lines', name='Média da semana (semanas a partir da dose)',
+            line=dict(color=COR_MEDIA_MOVEL, width=4), text=textos,
+            hovertemplate='%{text}<extra></extra>', connectgaps=False,
         )
     return estilizar_grafico(fig, "Evolução do peso no período", "Peso (kg)", altura=430)
 
@@ -1104,6 +1123,7 @@ def grafico_semanal_plotly(df_semanal, semanas_projecao=0, df_semanal_completo=N
         pd.to_datetime(df_semanal['inicio_semana']).dt.strftime('%d/%m/%Y'),
         datas.dt.strftime('%d/%m/%Y'),
         df_semanal['registros'].astype(int).astype(str),
+        df_semanal['dias_estimados'].astype(int).astype(str),
     ], axis=-1)
     paleta = paleta_grafico()
     fig = go.Figure()
@@ -1113,14 +1133,15 @@ def grafico_semanal_plotly(df_semanal, semanas_projecao=0, df_semanal_completo=N
         textfont=dict(size=10), customdata=detalhes,
         hovertemplate=(
             f'Semana de %{{customdata[0]}} a %{{customdata[1]}}<br>'
-            f'Média: %{{y:{formato}}}{unidade}<br>%{{customdata[2]}} registros<extra></extra>'
+            f'Média: %{{y:{formato}}}{unidade}<br>%{{customdata[2]}} dias com pesagem, '
+            f'%{{customdata[3]}} estimados pelos vizinhos<extra></extra>'
         ),
     )
     parcial = ~df_semanal['semana_completa'].astype(bool).to_numpy()
     if parcial.any():
         fig.add_scatter(
             x=datas[parcial], y=valores[parcial], mode='markers',
-            name='Semana em andamento (média parcial)', hoverinfo='skip',
+            name='Semana incompleta (média parcial)', hoverinfo='skip',
             marker=dict(symbol='circle-open', size=16, color=paleta['linha_semanal'], line=dict(width=2)),
         )
     titulo = f"Média semanal do {'peso' if altura_m is None else 'IMC'}"
@@ -1259,38 +1280,90 @@ def grafico_horizontes_ml_plotly(metricas):
     return fig
 
 
-def filtrar_registros_semanais(df_historico):
-    """Média do peso em blocos de 7 dias contados a partir do primeiro registro.
+def inicio_semanas_tratamento(df_historico):
+    """Dia em que as semanas começam: o da primeira dose registrada.
 
-    Semana 1 = dias 1 a 7, semana 2 = dias 8 a 14, e assim por diante. Cada
-    semana é marcada no seu 7.º dia; a semana em andamento (ainda sem os 7 dias)
-    entra com a média parcial dos registros que já tem.
-    Devolve as colunas data_registo, peso (média), registros e semana_completa.
+    Como a dose é semanal, as semanas ficam alinhadas aos dias de aplicação.
+    Sem doses registradas, usa o primeiro registro de peso.
     """
-    colunas = ['data_registo', 'peso', 'registros', 'semana_completa', 'inicio_semana']
-    if df_historico.empty:
-        return pd.DataFrame(columns=colunas)
+    datas = pd.to_datetime(df_historico['data_registo']).dt.normalize()
+    if 'tomou_dose' in df_historico:
+        com_dose = df_historico['tomou_dose'].fillna(False).astype(bool).to_numpy()
+        if com_dose.any():
+            return datas[com_dose].min()
+    return datas.min()
 
+
+def serie_diaria_peso(df_historico):
+    """Um peso por dia, do primeiro ao último registro.
+
+    Dias sem pesagem recebem o valor estimado pelos registros vizinhos
+    (interpolação linear no tempo: num dia isolado, é a média do anterior com
+    o seguinte). Dias com mais de um registro usam a média do dia.
+    """
     dados = df_historico[['data_registo', 'peso']].copy()
     dados['data_registo'] = pd.to_datetime(dados['data_registo']).dt.normalize()
     dados['peso'] = pd.to_numeric(dados['peso'], errors='coerce')
-    dados = dados.dropna(subset=['peso']).sort_values('data_registo')
+    dados = dados.dropna(subset=['peso'])
     if dados.empty:
+        return pd.DataFrame(columns=['data', 'peso', 'estimado'])
+    por_dia = dados.groupby('data_registo')['peso'].mean()
+    dias = pd.date_range(por_dia.index.min(), por_dia.index.max(), freq='D')
+    serie = por_dia.reindex(dias)
+    estimado = serie.isna().to_numpy()
+    serie = serie.interpolate(method='time')
+    return pd.DataFrame({'data': dias, 'peso': serie.to_numpy(dtype=float), 'estimado': estimado})
+
+
+def filtrar_registros_semanais(df_historico):
+    """Média do peso em cada semana do tratamento.
+
+    As semanas têm 7 dias e começam no dia da primeira dose (ver
+    inicio_semanas_tratamento). A média usa um peso por dia: os dias sem
+    pesagem entram com o valor estimado pelos vizinhos (serie_diaria_peso).
+    Cada semana é marcada no seu 7.º dia. Uma semana só é completa quando
+    todos os seus dias estão entre o primeiro e o último registro; as demais
+    (a em andamento, por exemplo) entram com a média parcial dos dias que têm.
+    Devolve: data_registo (7.º dia), peso (média), registros (dias com
+    pesagem), dias_estimados, semana_completa e inicio_semana.
+    """
+    colunas = [
+        'data_registo', 'peso', 'registros', 'dias_estimados',
+        'semana_completa', 'inicio_semana',
+    ]
+    if df_historico.empty:
+        return pd.DataFrame(columns=colunas)
+    diario = serie_diaria_peso(df_historico)
+    if diario.empty:
         return pd.DataFrame(columns=colunas)
 
-    data_inicio = dados['data_registo'].iloc[0]
-    ultimo_registro = dados['data_registo'].iloc[-1]
-    dados['semana'] = (dados['data_registo'] - data_inicio).dt.days // 7
-    semanas = dados.groupby('semana').agg(
+    inicio = inicio_semanas_tratamento(df_historico)
+    primeiro_dia, ultimo_dia = diario['data'].min(), diario['data'].max()
+    diario['semana'] = (diario['data'] - inicio).dt.days // 7
+    semanas = diario.groupby('semana').agg(
         peso=('peso', 'mean'),
-        registros=('peso', 'size'),
-        ultimo_registro_semana=('data_registo', 'max'),
+        dias=('peso', 'size'),
+        dias_estimados=('estimado', 'sum'),
     ).reset_index()
-    fim_semana = data_inicio + pd.to_timedelta(semanas['semana'] * 7 + 6, unit='D')
-    semanas['semana_completa'] = fim_semana <= ultimo_registro
-    semanas['data_registo'] = fim_semana
-    semanas['inicio_semana'] = fim_semana - pd.Timedelta(days=6)
+    semanas['inicio_semana'] = inicio + pd.to_timedelta(semanas['semana'] * 7, unit='D')
+    semanas['data_registo'] = semanas['inicio_semana'] + pd.Timedelta(days=6)
+    semanas['semana_completa'] = (
+        (semanas['inicio_semana'] >= primeiro_dia)
+        & (semanas['data_registo'] <= ultimo_dia)
+    )
+    semanas['dias_estimados'] = semanas['dias_estimados'].astype(int)
+    semanas['registros'] = semanas['dias'] - semanas['dias_estimados']
     return semanas[colunas].reset_index(drop=True)
+
+
+def semanas_no_periodo(df_semanal, dados_periodo):
+    """Semanas (calculadas com todo o histórico) que se sobrepõem ao período filtrado."""
+    if df_semanal.empty or dados_periodo.empty:
+        return df_semanal.iloc[0:0].copy()
+    datas = pd.to_datetime(dados_periodo['data_registo']).dt.normalize()
+    inicio_semana = pd.to_datetime(df_semanal['inicio_semana'])
+    fim_semana = pd.to_datetime(df_semanal['data_registo'])
+    return df_semanal[(fim_semana >= datas.min()) & (inicio_semana <= datas.max())].copy()
 
 
 def filtrar_marcas_semanais_completas(df_semanal):
@@ -1351,7 +1424,7 @@ def gerar_grafico_semanal(
             markersize=9,
             markerfacecolor='white',
             markeredgecolor='blue',
-            label='Semana em andamento (média parcial)',
+            label='Semana incompleta (média parcial)',
         )
     for data, valor in zip(datas, valores):
         ax.annotate(
@@ -1637,8 +1710,19 @@ def gerar_pdf_historico(
             fig, ax = plt.subplots(figsize=(11.69, 8.27))
             fig.subplots_adjust(left=0.10, right=0.95, top=0.88, bottom=0.16)
             ax.plot(dados['data_registo'], dados['peso'], marker='o', color='#1f77b4', label='Peso registrado')
-            if len(dados) >= 3:
-                ax.plot(dados['data_registo'], dados['peso'].rolling(7, min_periods=1).mean(), color='#ff7f0e', linewidth=2, label='Média móvel (7 registros)')
+            semanas_periodo = semanas_no_periodo(
+                filtrar_registros_semanais(historico_completo),
+                dados,
+            )
+            for indice, (_, semana) in enumerate(semanas_periodo.iterrows()):
+                ax.hlines(
+                    semana['peso'],
+                    pd.Timestamp(semana['inicio_semana']),
+                    pd.Timestamp(semana['data_registo']) + pd.Timedelta(hours=23),
+                    color='#ff7f0e',
+                    linewidth=3,
+                    label='Média da semana (semanas a partir da dose)' if indice == 0 else None,
+                )
             ax.set_title('Evolução do peso no período')
             ax.set_ylabel('Peso (kg)')
             ax.set_xlabel('Data')
@@ -2137,19 +2221,30 @@ def exibir_estatisticas(df_historico, perfil):
         "clicando na legenda e abrir em tela cheia pelo ícone no canto superior direito "
         "de cada gráfico."
     )
+    # As semanas são calculadas com todo o histórico (para começarem no dia da
+    # dose) e depois recortadas pelo período escolhido.
+    historico_semanal = semanas_no_periodo(filtrar_registros_semanais(df_historico), dados)
     st.subheader("Evolução do peso no período")
-    mostrar_grafico(grafico_peso_periodo_plotly(dados), "estatisticas_peso_periodo")
+    st.caption(
+        "A linha laranja é a média de cada semana do tratamento (7 dias a partir do dia "
+        "da dose). Dias sem pesagem entram com o valor estimado pela média dos registros "
+        "vizinhos."
+    )
+    mostrar_grafico(
+        grafico_peso_periodo_plotly(dados, historico_semanal),
+        "estatisticas_peso_periodo",
+    )
 
-    historico_semanal = filtrar_registros_semanais(dados)
     marcas_semanais_completas = filtrar_marcas_semanais_completas(historico_semanal)
     semanas_previsao = 4 if len(marcas_semanais_completas) > 1 else 0
     st.subheader("Média semanal do peso com previsão")
     st.caption(
-        "Cada ponto é a média dos pesos registrados em 7 dias seguidos, contados a partir "
-        "do primeiro registro, e fica marcado no 7.º dia da semana. O círculo vazado é a "
-        "semana em andamento, com a média parcial dos dias já registrados; a projeção usa "
-        "só as semanas completas. Valores em kg. Com um filtro de período, as semanas "
-        "são contadas a partir do primeiro registro do período."
+        "Cada ponto é a média do peso numa semana do tratamento: 7 dias contados a partir "
+        "do dia da primeira dose, para coincidir com os dias de aplicação. Dias sem pesagem "
+        "entram com o valor estimado pela média dos registros vizinhos. O ponto fica no "
+        "7.º dia da semana; o círculo vazado marca uma semana incompleta (por exemplo, a "
+        "em andamento), com a média parcial. A projeção usa só as semanas completas. "
+        "Valores em kg."
     )
     mostrar_grafico(
         grafico_semanal_plotly(
